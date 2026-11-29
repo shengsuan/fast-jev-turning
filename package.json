@@ -1,0 +1,13 @@
+{
+  "name": "fast-jev-turning",
+  "version": "0.1.0",
+  "description": "Agent 新收到的请求与当前会话无关时，提醒用户开启新会话",
+  "type": "module",
+  "scripts": {
+    "build": "tsc"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.6.0"
+  }
+}
