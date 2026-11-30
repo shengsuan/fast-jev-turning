@@ -5,16 +5,24 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 const env = process.env;
-const num = (key: string, fallback: number) => Number(env[key] ?? fallback);
+
+const toEnvKey = (camel: string): string => camel.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toUpperCase();
+const option = (camel: string): string | undefined => env[`CLAUDE_PLUGIN_OPTION_${toEnvKey(camel)}`] || undefined;
+const str = (camel: string, envKey: string): string | undefined => option(camel) ?? (env[envKey] || undefined);
+const num = (camel: string, envKey: string, fallback: number): number => {
+  const raw = option(camel) ?? env[envKey];
+  const n = Number(raw);
+  return raw === undefined || raw === "" || Number.isNaN(n) ? fallback : n;
+};
 
 const CFG = {
-  apiUrl: env.TYPESAFE_BASE_URL ?? "https://api.typesafe.ai/v1/systemone",
-  apiKey: env.TYPESAFE_API_KEY ?? "",
-  model: env.TYPESAFE_MODEL ?? "jev-latest",
-  enabled: env.FAST_JEV_TURNING_ENABLE !== "false",
-  timeoutMs: num("SESSION_GUARD_TIMEOUT_MS", 20_000),
-  minContextBytes: num("SESSION_GUARD_MIN_CONTEXT_BYTES", 20_000),
-  minUnrelated: num("SESSION_GUARD_MIN_UNRELATED_PROB", 0.7),
+  apiUrl: str("baseUrl", "TYPESAFE_BASE_URL") ?? "https://api.typesafe.ai/v1/systemone",
+  apiKey: str("apiKey", "TYPESAFE_API_KEY") ?? "",
+  model: str("model", "TYPESAFE_MODEL") ?? "jev-latest",
+  enabled: (option("enabled") ?? env.FAST_JEV_TURNING_ENABLE) !== "false",
+  timeoutMs: num("timeoutMs", "SESSION_GUARD_TIMEOUT_MS", 20_000),
+  minContextBytes: num("minContextBytes", "SESSION_GUARD_MIN_CONTEXT_BYTES", 20_000),
+  minUnrelated: num("minUnrelated", "SESSION_GUARD_MIN_UNRELATED_PROB", 0.7),
   pendingTtlMs: 600_000,
   staleBusyMs: 300_000,
   headBytes: 32_768,
@@ -158,7 +166,7 @@ function digest(path: string, size: number, prompt: string): string | null {
 
 async function judge(history: string, prompt: string): Promise<number | null> {
   if (!CFG.apiKey) {
-    logError("JEV_API_KEY 未配置，已跳过判断");
+    logError("TypeSafe API key 未配置（插件设置 apiKey 或 TYPESAFE_API_KEY），已跳过判断");
     return null;
   }
   try {

@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"$HOME/.claude/plugins/fast-jev-turning/dist/turning.js\"",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/dist/turning.js\"",
             "timeout": 5
           }
         ]
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"$HOME/.claude/plugins/fast-jev-turning/dist/turning.js\"",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/dist/turning.js\"",
             "timeout": 5
           }
         ]
@@ -27,7 +27,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"$HOME/.claude/plugins/fast-jev-turning/dist/turning.js\"",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/dist/turning.js\"",
             "timeout": 30
           }
         ]

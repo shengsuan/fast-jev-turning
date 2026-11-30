@@ -1,0 +1,239 @@
+#!/usr/bin/env node
+import { createHash } from "node:crypto";
+import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+const env = process.env;
+const toEnvKey = (camel) => camel.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toUpperCase();
+const option = (camel) => env[`CLAUDE_PLUGIN_OPTION_${toEnvKey(camel)}`] || undefined;
+const str = (camel, envKey) => option(camel) ?? (env[envKey] || undefined);
+const num = (camel, envKey, fallback) => {
+    const raw = option(camel) ?? env[envKey];
+    const n = Number(raw);
+    return raw === undefined || raw === "" || Number.isNaN(n) ? fallback : n;
+};
+const CFG = {
+    apiUrl: str("baseUrl", "TYPESAFE_BASE_URL") ?? "https://api.typesafe.ai/v1/systemone",
+    apiKey: str("apiKey", "TYPESAFE_API_KEY") ?? "",
+    model: str("model", "TYPESAFE_MODEL") ?? "jev-latest",
+    enabled: (option("enabled") ?? env.FAST_JEV_TURNING_ENABLE) !== "false",
+    timeoutMs: num("timeoutMs", "SESSION_GUARD_TIMEOUT_MS", 20_000),
+    minContextBytes: num("minContextBytes", "SESSION_GUARD_MIN_CONTEXT_BYTES", 20_000),
+    minUnrelated: num("minUnrelated", "SESSION_GUARD_MIN_UNRELATED_PROB", 0.7),
+    pendingTtlMs: 600_000,
+    staleBusyMs: 300_000,
+    headBytes: 32_768,
+    tailBytes: 262_144,
+    tailTurns: 12,
+    stateDir: env.SESSION_GUARD_STATE_DIR ?? join(homedir(), ".claude", "session-guard"),
+    debug: env.SESSION_GUARD_DEBUG === "1",
+};
+const QUESTIONS = {
+    relation: {
+        type: "choice",
+        instructions: "Does conversation_history help complete new_request? Pick the option that describes their relationship.",
+        criteria: {
+            continuation: "new_request directly continues, follows up on, corrects, or refers back to the conversation",
+            related: "new_request is about the same project or topic; files, decisions, or background in the conversation are useful for it",
+            unrelated: "new_request is about a different project or topic and does not depend on the conversation; keeping the conversation only adds useless context",
+        },
+    },
+};
+const log = (...args) => CFG.debug && console.error("[session-guard]", ...args);
+const sha = (s) => createHash("sha256").update(s).digest("hex").slice(0, 16);
+const clip = (s, n) => (s.length > n ? `${s.slice(0, n)}…` : s);
+const statePath = (id) => join(CFG.stateDir, `${id.replace(/[^\w-]/g, "_")}.json`);
+function logError(e) {
+    try {
+        mkdirSync(CFG.stateDir, { recursive: true });
+        appendFileSync(join(CFG.stateDir, "error.log"), `${new Date().toISOString()} ${e instanceof Error ? e.stack : String(e)}\n`);
+    }
+    catch { }
+}
+async function readStdin() {
+    const chunks = [];
+    for await (const c of process.stdin)
+        chunks.push(c);
+    return Buffer.concat(chunks).toString("utf8");
+}
+function loadState(id) {
+    try {
+        return JSON.parse(readFileSync(statePath(id), "utf8"));
+    }
+    catch {
+        return null;
+    }
+}
+function saveState(id, state) {
+    try {
+        writeFileSync(statePath(id), JSON.stringify(state));
+    }
+    catch (e) {
+        logError(e);
+    }
+}
+function readRange(fd, start, length) {
+    const buf = Buffer.allocUnsafe(length);
+    return buf.toString("utf8", 0, readSync(fd, buf, 0, length, start));
+}
+function textOf(content) {
+    if (typeof content === "string")
+        return content;
+    if (!Array.isArray(content))
+        return "";
+    let out = "";
+    for (const b of content)
+        if (b?.type === "text" && typeof b.text === "string")
+            out += `${out ? "\n" : ""}${b.text}`;
+    return out;
+}
+function toTurn(line) {
+    if (!line.includes('"type":"user"') && !line.includes('"type":"assistant"'))
+        return null;
+    if (line.includes('"tool_result"'))
+        return null;
+    let e;
+    try {
+        e = JSON.parse(line);
+    }
+    catch {
+        return null;
+    }
+    if ((e.type !== "user" && e.type !== "assistant") || e.isSidechain || e.isMeta)
+        return null;
+    const text = textOf(e.message?.content).trim();
+    return text && !(e.type === "user" && text.startsWith("<")) ? { role: e.type, text } : null;
+}
+function digest(path, size, prompt) {
+    const fd = openSync(path, "r");
+    try {
+        const whole = size <= CFG.headBytes + CFG.tailBytes;
+        const tailLines = readRange(fd, whole ? 0 : size - CFG.tailBytes, whole ? size : CFG.tailBytes).split("\n");
+        if (!whole)
+            tailLines.shift();
+        const tail = [];
+        for (let i = tailLines.length - 1; i >= 0 && tail.length <= CFG.tailTurns; i--) {
+            const t = toTurn(tailLines[i]);
+            if (t)
+                tail.push(t);
+        }
+        tail.reverse();
+        if (tail.at(-1)?.role === "user" && tail.at(-1).text === prompt)
+            tail.pop();
+        if (tail.length < 2)
+            return null;
+        const recent = tail.slice(-CFG.tailTurns);
+        const headLines = whole ? tailLines : readRange(fd, 0, CFG.headBytes).split("\n").slice(0, -1);
+        let first = null;
+        for (const line of headLines) {
+            const t = toTurn(line);
+            if (t?.role === "user") {
+                first = t;
+                break;
+            }
+        }
+        const lines = [];
+        if (first && !recent.some((t) => t.text === first.text)) {
+            lines.push(`[Conversation start] User: ${clip(first.text, 600)}`, "…(omitted)");
+        }
+        for (const t of recent)
+            lines.push(`${t.role === "user" ? "User" : "Assistant"}: ${clip(t.text, 500)}`);
+        return lines.join("\n");
+    }
+    finally {
+        closeSync(fd);
+    }
+}
+async function judge(history, prompt) {
+    if (!CFG.apiKey) {
+        logError("TypeSafe API key 未配置（插件设置 apiKey 或 TYPESAFE_API_KEY），已跳过判断");
+        return null;
+    }
+    try {
+        const res = await fetch(CFG.apiUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${CFG.apiKey}` },
+            body: JSON.stringify({
+                model: CFG.model,
+                state: { conversation_history: history, new_request: prompt },
+                questions: QUESTIONS,
+            }),
+            signal: AbortSignal.timeout(CFG.timeoutMs),
+        });
+        if (!res.ok)
+            throw new Error(`HTTP ${res.status}: ${clip(await res.text(), 300)}`);
+        const data = await res.json();
+        const p = data?.answers?.relation?.probabilities?.unrelated;
+        return typeof p === "number" ? p : null;
+    }
+    catch (e) {
+        logError(e);
+        return null;
+    }
+}
+async function onPrompt(input, state) {
+    const id = input.session_id;
+    const path = input.transcript_path;
+    const prompt = (input.prompt ?? "").trim();
+    const now = Date.now();
+    const hash = sha(prompt);
+    const markBusy = () => saveState(id, { status: "busy", updatedAt: now });
+    if (state?.skipNext)
+        return markBusy();
+    if (state?.pending?.hash === hash && now - state.pending.ts < CFG.pendingTtlMs)
+        return markBusy();
+    let size = 0;
+    let mtime = 0;
+    if (path) {
+        try {
+            const s = statSync(path);
+            size = s.size;
+            mtime = s.mtimeMs;
+        }
+        catch { }
+    }
+    const idle = !state || state.status === "idle" || now - mtime > CFG.staleBusyMs;
+    if (!idle || !path || size < CFG.minContextBytes)
+        return markBusy();
+    const history = digest(path, size, prompt);
+    if (!history)
+        return markBusy();
+    const unrelated = await judge(history, prompt);
+    log("P(unrelated)", unrelated);
+    if (unrelated !== null && unrelated >= CFG.minUnrelated) {
+        saveState(id, { status: "idle", updatedAt: now, pending: { hash, ts: now } });
+        const reason = [
+            `⚠️ 这条新请求与当前会话的历史关联很小（模型判定无关的概率 ${Math.round(unrelated * 100)}%）。`,
+            `继续沿用会带上约 ${(size / 1024).toFixed(0)}KB 的无关对话记录，既浪费 token，也可能干扰判断。`,
+            "",
+            "建议二选一：",
+            "  1. 输入 /clear（或退出后重新运行 claude）开启新会话，再发送这条请求 ← 推荐",
+            `  2. 仍要沿用当前会话：把刚才那条请求原样再发送一次（${CFG.pendingTtlMs / 60_000} 分钟内有效）`,
+        ].join("\n");
+        process.stdout.write(JSON.stringify({ decision: "block", reason }));
+        return;
+    }
+    markBusy();
+}
+async function main() {
+    if (!CFG.enabled)
+        return;
+    mkdirSync(CFG.stateDir, { recursive: true });
+    const input = JSON.parse(await readStdin());
+    const id = input.session_id;
+    if (input.hook_event_name === "SessionStart") {
+        saveState(id, { status: "idle", updatedAt: Date.now(), skipNext: input.source === "resume" });
+        return;
+    }
+    const state = loadState(id);
+    if (input.hook_event_name === "Stop") {
+        saveState(id, { status: "idle", updatedAt: Date.now(), pending: state?.pending });
+    }
+    else if (input.hook_event_name === "UserPromptSubmit") {
+        await onPrompt(input, state);
+    }
+}
+main().catch((e) => {
+    logError(e);
+    process.exit(0);
+});
