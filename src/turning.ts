@@ -1,8 +1,10 @@
 #!/usr/bin/env node
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const env = process.env;
 
@@ -28,6 +30,8 @@ const CFG = {
   headBytes: 32_768,
   tailBytes: 262_144,
   tailTurns: 12,
+  injectDelayMs: num("injectDelayMs", "SESSION_GUARD_INJECT_DELAY_MS", 600),
+  clearTimeoutMs: 10_000,
   stateDir: env.SESSION_GUARD_STATE_DIR ?? join(homedir(), ".claude", "session-guard"),
   debug: env.SESSION_GUARD_DEBUG === "1",
 };
@@ -43,8 +47,14 @@ interface HookInput {
 interface State {
   status: "idle" | "busy";
   updatedAt: number;
-  pending?: { hash: string; ts: number };
+  pending?: { hash: string; ts: number; prompt?: string; pane?: string };
   skipNext?: boolean;
+}
+
+interface RelayJob {
+  pane: string;
+  prompt: string;
+  clear: boolean;
 }
 
 interface Turn {
@@ -68,6 +78,11 @@ const QUESTIONS = {
 const log = (...args: unknown[]) => CFG.debug && console.error("[session-guard]", ...args);
 const sha = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 16);
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s);
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const block = (reason: string): void => {
+  process.stdout.write(JSON.stringify({ decision: "block", reason }));
+};
+const clearMarker = (pane: string) => join(CFG.stateDir, `cleared-${pane.replace(/\W/g, "_")}`);
 const statePath = (id: string) => join(CFG.stateDir, `${id.replace(/[^\w-]/g, "_")}.json`);
 
 function logError(e: unknown): void {
@@ -190,6 +205,41 @@ async function judge(history: string, prompt: string): Promise<number | null> {
   }
 }
 
+function tmux(...args: string[]): void {
+  execFileSync("tmux", args, { stdio: "ignore" });
+}
+
+function startRelay(job: RelayJob): void {
+  try {
+    const file = join(CFG.stateDir, `relay-${Date.now()}.json`);
+    writeFileSync(file, JSON.stringify(job));
+    spawn(process.execPath, [fileURLToPath(import.meta.url), "--relay", file], { detached: true, stdio: "ignore" }).unref();
+  } catch (e) {
+    logError(e);
+  }
+}
+
+async function relay(file: string): Promise<void> {
+  const job: RelayJob = JSON.parse(readFileSync(file, "utf8"));
+  rmSync(file, { force: true });
+  await sleep(CFG.injectDelayMs);
+
+  if (job.clear) {
+    const marker = clearMarker(job.pane);
+    rmSync(marker, { force: true });
+    tmux("send-keys", "-t", job.pane, "/clear", "Enter");
+    for (const deadline = Date.now() + CFG.clearTimeoutMs; Date.now() < deadline && !existsSync(marker); ) await sleep(100);
+    if (!existsSync(marker)) throw new Error("等待 /clear 完成超时，已放弃发送");
+    rmSync(marker, { force: true });
+    await sleep(CFG.injectDelayMs);
+  }
+
+  tmux("set-buffer", "-b", "session-guard", "--", job.prompt);
+  tmux("paste-buffer", "-p", "-r", "-d", "-b", "session-guard", "-t", job.pane);
+  await sleep(150);
+  tmux("send-keys", "-t", job.pane, "Enter");
+}
+
 async function onPrompt(input: HookInput, state: State | null): Promise<void> {
   const id = input.session_id;
   const path = input.transcript_path;
@@ -200,7 +250,16 @@ async function onPrompt(input: HookInput, state: State | null): Promise<void> {
 
   if (state?.skipNext) return markBusy();
 
-  if (state?.pending?.hash === hash && now - state.pending.ts < CFG.pendingTtlMs) return markBusy();
+  const pending = state?.pending;
+  if (pending && now - pending.ts < CFG.pendingTtlMs) {
+    if (pending.pane && pending.prompt && (prompt === "1" || prompt === "2")) {
+      const fresh = prompt === "1";
+      startRelay({ pane: pending.pane, prompt: pending.prompt, clear: fresh });
+      saveState(id, { status: "idle", updatedAt: now, pending: fresh ? undefined : { ...pending, ts: now } });
+      return block(fresh ? "🔄 正在新开会话并发送刚才的请求…" : "▶️ 继续使用当前会话，正在发送刚才的请求…");
+    }
+    if (pending.hash === hash) return markBusy();
+  }
 
   let size = 0;
   let mtime = 0;
@@ -222,17 +281,21 @@ async function onPrompt(input: HookInput, state: State | null): Promise<void> {
   log("P(unrelated)", unrelated);
 
   if (unrelated !== null && unrelated >= CFG.minUnrelated) {
-    saveState(id, { status: "idle", updatedAt: now, pending: { hash, ts: now } });
-    const reason = [
+    const pane = env.TMUX && env.TMUX_PANE ? env.TMUX_PANE : undefined;
+    saveState(id, { status: "idle", updatedAt: now, pending: { hash, ts: now, ...(pane && { prompt, pane }) } });
+    const head = [
       `⚠️ 这条新请求与当前会话的历史关联很小（模型判定无关的概率 ${Math.round(unrelated * 100)}%）。`,
       `继续沿用会带上约 ${(size / 1024).toFixed(0)}KB 的无关对话记录，既浪费 token，也可能干扰判断。`,
       "",
-      "建议二选一：",
-      "  1. 输入 /clear（或退出后重新运行 claude）开启新会话，再发送这条请求 ← 推荐",
-      `  2. 仍要沿用当前会话：把刚才那条请求原样再发送一次（${CFG.pendingTtlMs / 60_000} 分钟内有效）`,
-    ].join("\n");
-    process.stdout.write(JSON.stringify({ decision: "block", reason }));
-    return;
+    ];
+    const options = pane
+      ? ["请回复数字选择：", "  1  新开会话，并自动发送刚才的请求（推荐）", "  2  继续使用当前会话，直接发送刚才的请求"]
+      : [
+          "当前终端不在 tmux 中，无法自动切换，请二选一：",
+          "  1. 输入 /clear（或退出后重新运行 claude）开启新会话，再发送这条请求 ← 推荐",
+          `  2. 仍要沿用当前会话：把刚才那条请求原样再发送一次（${CFG.pendingTtlMs / 60_000} 分钟内有效）`,
+        ];
+    return block([...head, ...options].join("\n"));
   }
 
   markBusy();
@@ -246,6 +309,7 @@ async function main(): Promise<void> {
 
   if (input.hook_event_name === "SessionStart") {
     saveState(id, { status: "idle", updatedAt: Date.now(), skipNext: input.source === "resume" });
+    if (input.source === "clear" && env.TMUX_PANE) writeFileSync(clearMarker(env.TMUX_PANE), "");
     return;
   }
 
@@ -257,7 +321,7 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((e) => {
+(process.argv[2] === "--relay" ? relay(process.argv[3]) : main()).catch((e) => {
   logError(e);
   process.exit(0);
 });
