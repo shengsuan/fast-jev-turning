@@ -1,0 +1,16 @@
+{
+  "name": "fast-jev-turning",
+  "owner": {
+    "name": "",
+    "url": ""
+  },
+  "plugins": [
+    {
+      "name": "fast-jev-turning",
+      "source": "./",
+      "description": "Agent 新收到的请求与当前会话无关时，提醒用户开启新会话",
+      "version": "0.1.0",
+      "license": "MIT"
+    }
+  ]
+}

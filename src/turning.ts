@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { createHash } from "node:crypto";
-import { closeSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -8,12 +8,13 @@ const env = process.env;
 const num = (key: string, fallback: number) => Number(env[key] ?? fallback);
 
 const CFG = {
-  baseUrl: (env.JEV_BASE_URL ?? "").replace(/\/+$/, ""),
-  apiKey: env.JEV_API_KEY ?? "",
-  model: env.JEV_MODEL ?? "systemone",
+  apiUrl: env.TYPESAFE_BASE_URL ?? "https://api.typesafe.ai/v1/systemone",
+  apiKey: env.TYPESAFE_API_KEY ?? "",
+  model: env.TYPESAFE_MODEL ?? "jev-latest",
+  enabled: env.FAST_JEV_TURNING_ENABLE !== "false",
   timeoutMs: num("SESSION_GUARD_TIMEOUT_MS", 20_000),
   minContextBytes: num("SESSION_GUARD_MIN_CONTEXT_BYTES", 20_000),
-  minConfidence: num("SESSION_GUARD_MIN_CONFIDENCE", 0.7),
+  minUnrelated: num("SESSION_GUARD_MIN_UNRELATED_PROB", 0.7),
   pendingTtlMs: 600_000,
   staleBusyMs: 300_000,
   headBytes: 32_768,
@@ -28,18 +29,14 @@ interface HookInput {
   transcript_path?: string;
   hook_event_name: string;
   prompt?: string;
+  source?: string;
 }
 
 interface State {
   status: "idle" | "busy";
   updatedAt: number;
   pending?: { hash: string; ts: number };
-}
-
-interface Verdict {
-  relation: "continuation" | "related" | "unrelated";
-  confidence: number;
-  reason: string;
+  skipNext?: boolean;
 }
 
 interface Turn {
@@ -47,24 +44,36 @@ interface Turn {
   text: string;
 }
 
-const RELATIONS = new Set(["continuation", "related", "unrelated"]);
-
-const SYSTEM_PROMPT = `你是「会话路由判断器」。给你某个编程助手会话的历史摘要和用户的新请求，判断历史对完成新请求是否有帮助。
-
-relation 取值：
-- continuation：新请求是对上文的直接延续、追问、修正或引用（如"再改一下""上面那个函数"）
-- related：同一项目/主题，历史里的文件、决策、背景对新任务有参考价值
-- unrelated：新任务与历史明显无关（不同项目、不同主题），且没有任何指代或依赖历史的迹象，带着历史只会增加无用上下文
-
-原则：拿不准时一律判 related，宁可不切换也不要误切换。
-
-只输出一个 JSON 对象，不要任何其他文字：
-{"relation":"continuation|related|unrelated","confidence":0到1的数字,"reason":"不超过40字的中文理由"}`;
+const QUESTIONS = {
+  relation: {
+    type: "choice",
+    instructions: "Does conversation_history help complete new_request? Pick the option that describes their relationship.",
+    criteria: {
+      continuation: "new_request directly continues, follows up on, corrects, or refers back to the conversation",
+      related: "new_request is about the same project or topic; files, decisions, or background in the conversation are useful for it",
+      unrelated:
+        "new_request is about a different project or topic and does not depend on the conversation; keeping the conversation only adds useless context",
+    },
+  },
+};
 
 const log = (...args: unknown[]) => CFG.debug && console.error("[session-guard]", ...args);
 const sha = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 16);
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s);
 const statePath = (id: string) => join(CFG.stateDir, `${id.replace(/[^\w-]/g, "_")}.json`);
+
+function logError(e: unknown): void {
+  try {
+    mkdirSync(CFG.stateDir, { recursive: true });
+    appendFileSync(join(CFG.stateDir, "error.log"), `${new Date().toISOString()} ${e instanceof Error ? e.stack : String(e)}\n`);
+  } catch {}
+}
+
+async function readStdin(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const c of process.stdin) chunks.push(c as Buffer);
+  return Buffer.concat(chunks).toString("utf8");
+}
 
 function loadState(id: string): State | null {
   try {
@@ -76,10 +85,9 @@ function loadState(id: string): State | null {
 
 function saveState(id: string, state: State): void {
   try {
-    mkdirSync(CFG.stateDir, { recursive: true });
     writeFileSync(statePath(id), JSON.stringify(state));
   } catch (e) {
-    log("saveState failed", e);
+    logError(e);
   }
 }
 
@@ -139,41 +147,37 @@ function digest(path: string, size: number, prompt: string): string | null {
 
     const lines: string[] = [];
     if (first && !recent.some((t) => t.text === first!.text)) {
-      lines.push(`[会话起点] 用户: ${clip(first.text, 600)}`, "……（中间省略）");
+      lines.push(`[Conversation start] User: ${clip(first.text, 600)}`, "…(omitted)");
     }
-    for (const t of recent) lines.push(`${t.role === "user" ? "用户" : "助手"}: ${clip(t.text, 500)}`);
+    for (const t of recent) lines.push(`${t.role === "user" ? "User" : "Assistant"}: ${clip(t.text, 500)}`);
     return lines.join("\n");
   } finally {
     closeSync(fd);
   }
 }
 
-async function judge(history: string, prompt: string): Promise<Verdict | null> {
-  if (!CFG.baseUrl || !CFG.apiKey) return null;
+async function judge(history: string, prompt: string): Promise<number | null> {
+  if (!CFG.apiKey) {
+    logError("JEV_API_KEY 未配置，已跳过判断");
+    return null;
+  }
   try {
-    const res = await fetch(`${CFG.baseUrl}/chat/completions`, {
+    const res = await fetch(CFG.apiUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${CFG.apiKey}` },
       body: JSON.stringify({
         model: CFG.model,
-        temperature: 0,
-        max_tokens: 120,
-        messages: [
-          { role: "system", content: SYSTEM_PROMPT },
-          { role: "user", content: `<history>\n${history}\n</history>\n\n<new_request>\n${prompt}\n</new_request>` },
-        ],
+        state: { conversation_history: history, new_request: prompt },
+        questions: QUESTIONS,
       }),
       signal: AbortSignal.timeout(CFG.timeoutMs),
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}: ${clip(await res.text(), 300)}`);
     const data: any = await res.json();
-    const match = String(data?.choices?.[0]?.message?.content ?? "").match(/\{[\s\S]*\}/);
-    if (!match) return null;
-    const v = JSON.parse(match[0]);
-    if (!RELATIONS.has(v.relation)) return null;
-    return { relation: v.relation, confidence: Number(v.confidence) || 0, reason: String(v.reason ?? "") };
+    const p = data?.answers?.relation?.probabilities?.unrelated;
+    return typeof p === "number" ? p : null;
   } catch (e) {
-    log("judge failed", e);
+    logError(e);
     return null;
   }
 }
@@ -185,6 +189,8 @@ async function onPrompt(input: HookInput, state: State | null): Promise<void> {
   const now = Date.now();
   const hash = sha(prompt);
   const markBusy = () => saveState(id, { status: "busy", updatedAt: now });
+
+  if (state?.skipNext) return markBusy();
 
   if (state?.pending?.hash === hash && now - state.pending.ts < CFG.pendingTtlMs) return markBusy();
 
@@ -204,13 +210,13 @@ async function onPrompt(input: HookInput, state: State | null): Promise<void> {
   const history = digest(path, size, prompt);
   if (!history) return markBusy();
 
-  const verdict = await judge(history, prompt);
-  log("verdict", verdict);
+  const unrelated = await judge(history, prompt);
+  log("P(unrelated)", unrelated);
 
-  if (verdict?.relation === "unrelated" && verdict.confidence >= CFG.minConfidence) {
+  if (unrelated !== null && unrelated >= CFG.minUnrelated) {
     saveState(id, { status: "idle", updatedAt: now, pending: { hash, ts: now } });
     const reason = [
-      `⚠️ 这条新请求与当前会话的历史关联很小（${verdict.reason}）。`,
+      `⚠️ 这条新请求与当前会话的历史关联很小（模型判定无关的概率 ${Math.round(unrelated * 100)}%）。`,
       `继续沿用会带上约 ${(size / 1024).toFixed(0)}KB 的无关对话记录，既浪费 token，也可能干扰判断。`,
       "",
       "建议二选一：",
@@ -225,11 +231,13 @@ async function onPrompt(input: HookInput, state: State | null): Promise<void> {
 }
 
 async function main(): Promise<void> {
-  const input: HookInput = JSON.parse(readFileSync(0, "utf8"));
+  if (!CFG.enabled) return;
+  mkdirSync(CFG.stateDir, { recursive: true });
+  const input: HookInput = JSON.parse(await readStdin());
   const id = input.session_id;
 
   if (input.hook_event_name === "SessionStart") {
-    saveState(id, { status: "idle", updatedAt: Date.now() });
+    saveState(id, { status: "idle", updatedAt: Date.now(), skipNext: input.source === "resume" });
     return;
   }
 
@@ -242,6 +250,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((e) => {
-  log("fatal", e);
+  logError(e);
   process.exit(0);
 });

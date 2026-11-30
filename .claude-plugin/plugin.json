@@ -1,0 +1,49 @@
+{
+  "name": "fast-jev-turning",
+  "version": "0.1.0",
+  "description": "Agent 新收到的请求与当前会话无关时，提醒用户开启新会话",
+  "license": "MIT",
+  "userConfig": {
+    "enabled": {
+      "type": "boolean",
+      "title": "启用插件",
+      "description": "是否启用会话守卫；设为 false 将完全禁用，所有请求正常通过。",
+      "default": true
+    },
+    "apiKey": {
+      "type": "string",
+      "title": "TypeSafe API key",
+      "description": "TypeSafe API key。留空则使用 TYPESAFE_API_KEY 环境变量。",
+      "sensitive": true
+    },
+    "baseUrl": {
+      "type": "string",
+      "title": "TypeSafe base URL",
+      "description": "判定服务端点。留空则使用 TYPESAFE_BASE_URL，再无则 https://api.typesafe.ai/v1/systemone。"
+    },
+    "model": {
+      "type": "string",
+      "title": "Jev 模型",
+      "description": "TypeSafe Jev 模型名称。",
+      "default": "jev-latest"
+    },
+    "minUnrelated": {
+      "type": "number",
+      "title": "无关判定阈值",
+      "description": "模型判定新请求与当前会话无关的概率高于此值时提醒开启新会话；0 关闭提醒。",
+      "default": 0.7
+    },
+    "minContextBytes": {
+      "type": "number",
+      "title": "最小上下文字节数",
+      "description": "转录文件小于此字节数时不做无关判定。",
+      "default": 20000
+    },
+    "timeoutMs": {
+      "type": "number",
+      "title": "判定请求超时",
+      "description": "向 TypeSafe 发出无关判定请求的超时时间（毫秒）。",
+      "default": 20000
+    }
+  }
+}
