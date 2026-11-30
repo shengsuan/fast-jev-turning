@@ -111,6 +111,15 @@ npm run build
 }
 ```
 
+## Claude Code 插件安装说明
+
+以下步骤将 `fast-jev-turning` 作为完整的 Claude Code Hook 插件安装到你的本地环境：
+
+```sh
+claude plugin marketplace add shengsuan/fast-jev-turning
+claude plugin install fast-jev-turning@fast-jev-turning
+```
+
 ## 插件配置（`.claude-plugin/plugin.json`）
 
 `userConfig` 中可供前端/市场界面读取的配置项：
